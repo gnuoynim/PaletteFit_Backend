@@ -329,7 +329,12 @@ async def agent_chat(request: Request, req: AgentRequest, session_id: str = Depe
                 last_item_context=last_item_context,
             ))
 
-        chunks = await asyncio.to_thread(_run_chat)
+        try:
+            chunks = await asyncio.to_thread(_run_chat)
+        except Exception as e:
+            yield _sse("text", {"content": f"답변을 만드는 중 오류가 발생했어요. 잠시 후 다시 시도해주세요. ({str(e)[:80]})"})
+            yield "data: [DONE]\n\n"
+            return
 
         for chunk in chunks:
             if chunk.text:
