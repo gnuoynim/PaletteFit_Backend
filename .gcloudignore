@@ -1,0 +1,11 @@
+# Cloud Run 소스 배포 시 업로드 제외
+.gcloudignore
+.git
+.gitignore
+venv/
+__pycache__/
+*.pyc
+.env
+data/
+.DS_Store
+.vscode/

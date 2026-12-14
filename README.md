@@ -150,7 +150,7 @@ sequenceDiagram
 | Backend | FastAPI, Pydantic v2, SSE 스트리밍 |
 | AI | Google Gemini 3.5 Flash (Function Calling, Thinking Mode, Multimodal) |
 | 색공학 | OpenCV, Pillow, NumPy (CIELAB · Delta-E · KMeans) |
-| 배포 | Docker, Railway / Render |
+| 배포 | Backend: Docker → Google Cloud Run (서울) · Frontend: Vercel |
 
 ---
 
@@ -181,6 +181,19 @@ npm run dev
 ```
 
 `http://localhost:3000` 에서 인트로 모달 → "데모 시작"으로 즉시 시연 가능.
+
+### 배포 (Google Cloud Run)
+
+```bash
+cd backend
+gcloud run deploy palettefit-backend --source . --region asia-northeast3 \
+  --allow-unauthenticated --memory 1Gi --min-instances 0 --max-instances 1 \
+  --set-secrets GEMINI_API_KEY=gemini-api-key:latest \
+  --set-env-vars "^@^ALLOWED_ORIGINS=https://palette-fit-frontend.vercel.app"
+```
+
+- Gemini 키는 Secret Manager(`gemini-api-key`)에 보관
+- `--max-instances 1`: 톤 결과를 인스턴스 로컬 JSON에 저장하므로 단일 인스턴스로 고정 (데모용 단순화)
 
 ---
 
