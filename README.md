@@ -49,7 +49,7 @@ graph TB
         DEMO[/demo — 데모 시드/]
     end
 
-    subgraph AI["AI Layer · Gemini 2.5 Flash"]
+    subgraph AI["AI Layer · Gemini 3.5 Flash"]
         DECIDE[agent_decide<br/>Function Calling +<br/>Thinking Mode]
         DRAPE[analyze_tone<br/>품질평가 + 드레이프 합성]
         FIT[analyze_clothing<br/>OpenCV 색추출 + LAB 매칭]
@@ -148,7 +148,7 @@ sequenceDiagram
 |---|---|
 | Frontend | Next.js 16 (App Router, Turbopack), React 19, TypeScript, Tailwind v4 |
 | Backend | FastAPI, Pydantic v2, SSE 스트리밍 |
-| AI | Google Gemini 2.5 Flash (Function Calling, Thinking Mode, Multimodal) |
+| AI | Google Gemini 3.5 Flash (Function Calling, Thinking Mode, Multimodal) |
 | 색공학 | OpenCV, Pillow, NumPy (CIELAB · Delta-E · KMeans) |
 | 배포 | Docker, Railway / Render |
 

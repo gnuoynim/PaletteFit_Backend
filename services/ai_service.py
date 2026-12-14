@@ -12,7 +12,7 @@ from PIL import Image
 from google import genai
 from google.genai import types
 
-MODEL = "gemini-2.5-flash"
+MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")
 
 
 _client = None
