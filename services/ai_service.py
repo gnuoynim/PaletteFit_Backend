@@ -3,6 +3,8 @@ import json
 import math
 import base64
 import binascii
+import hashlib
+import re
 from io import BytesIO
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -585,10 +587,47 @@ _CATEGORY_ROI = {
 
 def _rgb_to_lab(rgb: Tuple[int, int, int]) -> Tuple[float, float, float]:
     """RGB -> CIELAB (정규화된 L*a*b* 스케일)"""
-    pixel = np.array([[[rgb[2], rgb[1], rgb[0]]]], dtype=np.uint8)
-    lab = cv2.cvtColor(pixel, cv2.COLOR_BGR2LAB)[0][0]
-    # OpenCV LAB: L=[0,255], a,b=[0,255] centered 128 → 표준 스케일로 변환
-    return float(lab[0]) * 100.0 / 255.0, float(lab[1]) - 128.0, float(lab[2]) - 128.0
+    # float32 입력이면 OpenCV가 표준 스케일(L 0~100, a·b 실수)로 바로 준다 — 8비트 반올림 오차 없음
+    pixel = np.array([[[rgb[0], rgb[1], rgb[2]]]], dtype=np.float32) / 255.0
+    lab = cv2.cvtColor(pixel, cv2.COLOR_RGB2Lab)[0][0]
+    return float(lab[0]), float(lab[1]), float(lab[2])
+
+
+def _lab_to_rgb(lab: Tuple[float, float, float]) -> Tuple[int, int, int]:
+    """CIELAB → RGB (화면에 못 그리는 색은 가장자리로 자른다)."""
+    pixel = np.array([[list(lab)]], dtype=np.float32)
+    rgb = np.clip(cv2.cvtColor(pixel, cv2.COLOR_Lab2RGB)[0][0], 0, 1)
+    return tuple(int(round(float(c) * 255)) for c in rgb)  # type: ignore[return-value]
+
+
+def _delta_e2000(lab1: Tuple[float, float, float], lab2: Tuple[float, float, float]) -> float:
+    """CIEDE2000 — 사람 눈의 색 차이에 더 가깝게 보정한 색차 (CIE76은 밝은 색·선명한 색에서 차이를 과장한다).
+    대략 2 이하 = 구분 어려움, 6 이하 = 같은 색으로 봄, 15 이상 = 다른 색."""
+    L1, a1, b1 = lab1
+    L2, a2, b2 = lab2
+    cbar = (math.hypot(a1, b1) + math.hypot(a2, b2)) / 2
+    g = 0.5 * (1 - math.sqrt(cbar ** 7 / (cbar ** 7 + 25 ** 7)))
+    a1p, a2p = (1 + g) * a1, (1 + g) * a2
+    c1p, c2p = math.hypot(a1p, b1), math.hypot(a2p, b2)
+    h1p = math.degrees(math.atan2(b1, a1p)) % 360
+    h2p = math.degrees(math.atan2(b2, a2p)) % 360
+    dlp, dcp = L2 - L1, c2p - c1p
+    if c1p * c2p == 0:
+        dhp, hbar = 0.0, h1p + h2p
+    else:
+        dh = h2p - h1p
+        dhp = dh - 360 if dh > 180 else dh + 360 if dh < -180 else dh
+        s = h1p + h2p
+        hbar = s / 2 if abs(h1p - h2p) <= 180 else (s + 360) / 2 if s < 360 else (s - 360) / 2
+    dHp = 2 * math.sqrt(c1p * c2p) * math.sin(math.radians(dhp / 2))
+    lbar, cbarp = (L1 + L2) / 2, (c1p + c2p) / 2
+    t = (1 - 0.17 * math.cos(math.radians(hbar - 30)) + 0.24 * math.cos(math.radians(2 * hbar))
+         + 0.32 * math.cos(math.radians(3 * hbar + 6)) - 0.20 * math.cos(math.radians(4 * hbar - 63)))
+    sl = 1 + 0.015 * (lbar - 50) ** 2 / math.sqrt(20 + (lbar - 50) ** 2)
+    sc = 1 + 0.045 * cbarp
+    sh = 1 + 0.015 * cbarp * t
+    rt = -math.sin(math.radians(60 * math.exp(-(((hbar - 275) / 25) ** 2)))) * 2 * math.sqrt(cbarp ** 7 / (cbarp ** 7 + 25 ** 7))
+    return math.sqrt((dlp / sl) ** 2 + (dcp / sc) ** 2 + (dHp / sh) ** 2 + rt * (dcp / sc) * (dHp / sh))
 
 
 def _delta_e(rgb1: Tuple[int, int, int], rgb2: Tuple[int, int, int]) -> float:
@@ -713,6 +752,7 @@ def _extract_color_features(image_base64: str, category: str = "") -> Dict[str, 
     pixels = np.float32(pixels)
     n_clusters = min(7, max(3, len(pixels) // 10))
     criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 80, 0.1)
+    cv2.setRNGSeed(0)  # 같은 사진 → 같은 대표색 (KMeans 초기값이 전역 난수에 따라 바뀌지 않게)
     _, labels, centers = cv2.kmeans(pixels, n_clusters, None, criteria, 8, cv2.KMEANS_PP_CENTERS)
     counts = np.bincount(labels.flatten(), minlength=n_clusters)
     total_px = float(counts.sum())
@@ -804,96 +844,220 @@ def _min_color_dist(target_hex: str, candidates: List[str]) -> Optional[float]:
     return min(dists) if dists else None
 
 
-def _score_fit(features: Dict, category: str, user_tone: Optional[Dict]) -> Dict:
-    item_hex = features["dominantHex"]
-    item_ut = features["undertoneHint"]
-    item_val = features["value"]
-    item_chr = features["chroma"]
+# ── 퍼스널 톤 궁합 점수 ──
+# 옷 색을 숫자 세 개로 잰다: 온도감(-1 차가움 ~ +1 따뜻함), 밝기(CIELAB L* 0~100), 선명도(C* 채도).
+# 내 톤은 축마다 '잘 받는 범위'를 갖고, 옷 색이 범위 안이면 +, 벗어난 만큼 - 를 받는다.
+# 여기에 내 베스트/워스트 팔레트와의 거리(CIEDE2000)를 더한다. 항목별 점수는 화면에 그대로 보여준다.
+# (퍼스널 컬러 이론을 단순화한 규칙이다 — 과학적 진단이 아니라, 같은 입력에 같은 근거로 판단하기 위한 기준)
 
+# LAB 색상각 → 온도감. 빨강은 푸른 쪽(라즈베리)이 쿨, 주황 쪽(코랄)이 웜. 노랑~주황이 가장 따뜻하고 파랑이 가장 차갑다.
+_WARMTH_ANCHORS = [
+    (0, -0.4), (20, -0.1), (35, 0.4), (55, 0.9), (75, 1.0), (95, 0.8), (115, 0.4),
+    (140, 0.0), (180, -0.6), (230, -1.0), (280, -1.0), (310, -0.8), (340, -0.6), (360, -0.4),
+]
+_NEUTRAL_WARMTH = 0.25  # 온도감이 이보다 약하면 중립 (흰·검·회색, 아주 연한 색)
+
+
+def _hue_warmth(h: float) -> float:
+    for (h0, w0), (h1, w1) in zip(_WARMTH_ANCHORS, _WARMTH_ANCHORS[1:]):
+        if h0 <= h <= h1:
+            return w0 + (w1 - w0) * (h - h0) / (h1 - h0)
+    return 0.0
+
+
+def _color_metrics(rgb: Tuple[int, int, int]) -> Dict[str, float]:
+    """옷 색 하나를 온도감·밝기·선명도 숫자로."""
+    L, a, b = _rgb_to_lab(rgb)
+    C = math.hypot(a, b)
+    h = math.degrees(math.atan2(b, a)) % 360
+    warmth = _hue_warmth(h) * min(1.0, C / 18.0)  # 채도가 낮을수록 온도감이 약해진다
+    return {"L": round(L, 1), "C": round(C, 1), "h": round(h, 1), "warmth": round(warmth, 2)}
+
+
+# 시즌별 잘 받는 범위 — 밝기 L*, 선명도 C*. 톤 분석에서 밝기·선명도를 따로 판정했으면 그 값이 우선한다.
+_SEASON_PROFILE = {
+    "봄": {"temp": 1, "L": (60, 93), "C": (30, 80)},
+    "여름": {"temp": -1, "L": (60, 93), "C": (4, 32)},
+    "가을": {"temp": 1, "L": (25, 62), "C": (12, 50)},
+    "겨울": {"temp": -1, "L": (8, 50), "C": (30, 90), "contrast": True},  # 검정·순백 같은 강한 대비도 소화
+}
+_BRIGHT_RANGE = {"라이트": (58, 93), "딥": (18, 62), "light": (58, 93), "mid": (40, 75), "deep": (18, 62)}
+_SAT_RANGE = {"클리어": (30, 90), "소프트": (4, 32), "clear": (30, 90), "soft": (4, 32)}
+_NEAR_FACE = {"상의", "원피스", "아우터"}
+
+# 점수 배분 (기본 50점에서 시작)
+_PTS_TEMP = 22      # 온도감이 완전히 같은 방향 +22 / 반대 -22
+_PTS_L = 12         # 밝기 범위 안 +12, 25 이상 벗어나면 -12
+_PTS_C = 10         # 선명도 범위 안 +10, 20 이상 벗어나면 -10
+_PTS_BEST = 25      # 베스트 컬러와 거의 같은 색 +25
+_PTS_WORST = 35     # 워스트 컬러와 거의 같은 색 -35
+_NEAR_PALETTE = 15.0  # CIEDE2000 이 미만이면 '비슷한 색'
+_SAME_PALETTE = 6.0   # 이 이하면 '같은 색'으로 보고 가감점을 다 준다
+
+
+def _tone_profile(user_tone: Dict) -> Dict[str, Any]:
+    season = str(user_tone.get("season", "") or "")
+    base = next((p for k, p in _SEASON_PROFILE.items() if k in season), {})
+    temp = {"웜톤": 1, "쿨톤": -1, "warm": 1, "cool": -1}.get(user_tone.get("undertone", ""), base.get("temp", 0))
+    L = _BRIGHT_RANGE.get(user_tone.get("brightness", "")) or _BRIGHT_RANGE.get(user_tone.get("value", "")) or base.get("L") or (35, 85)
+    C = _SAT_RANGE.get(user_tone.get("saturation", "")) or _SAT_RANGE.get(user_tone.get("chroma", "")) or base.get("C") or (8, 50)
+    return {"temp": temp, "L": L, "C": C, "contrast": bool(base.get("contrast"))}
+
+
+def _gap(x: float, rng: Tuple[float, float]) -> float:
+    """범위 밖으로 벗어난 양 (아래면 음수, 위면 양수, 안이면 0)."""
+    lo, hi = rng
+    return x - lo if x < lo else x - hi if x > hi else 0.0
+
+
+def _nearest_palette(item_hex: str, items) -> Optional[Dict[str, Any]]:
+    """팔레트에서 옷 색과 가장 가까운 색 (이름·헥스·CIEDE2000 거리)."""
+    item_lab = _rgb_to_lab(_hex_to_rgb(item_hex))
+    best = None
+    for it in items or []:
+        h = (it.get("hex") if isinstance(it, dict) else it) or ""
+        h = str(h).strip().upper()
+        if not _HEX_RE.match(h):
+            continue
+        name = (str(it.get("name", "")).strip() if isinstance(it, dict) else "") or _nearest_color_name(_hex_to_rgb(h))
+        d = _delta_e2000(item_lab, _rgb_to_lab(_hex_to_rgb(h)))
+        if best is None or d < best["deltaE"]:
+            best = {"name": name, "hex": h, "deltaE": round(d, 1)}
+    return best
+
+
+def _fit_breakdown(rgb: Tuple[int, int, int], category: str, user_tone: Dict) -> Dict[str, Any]:
+    """항목별 가감점과 판정. _score_fit·_tone_compare가 같은 계산을 쓴다."""
+    prof = _tone_profile(user_tone)
+    m = _color_metrics(rgb)
+    weight = _CATEGORY_WEIGHT.get(category, 0.5)
+    item_hex = _rgb_to_hex(rgb)
+    achromatic_extreme = m["C"] < 10 and (m["L"] >= 90 or m["L"] <= 25)
+
+    # 1) 온도감
+    w = m["warmth"]
+    if prof["temp"] == 0 or abs(w) < _NEUTRAL_WARMTH:
+        temp_pts, temp_match, temp_tag = 4.0, "neutral", "중립 계열"
+    else:
+        k = w * prof["temp"]
+        temp_pts = _PTS_TEMP * k
+        temp_match, temp_tag = ("good", "언더톤 조화") if k > 0 else ("bad", "언더톤 불일치")
+
+    # 2) 밝기 / 3) 선명도 — 겨울은 검정·순백 같은 무채색 대비색도 범위 안으로 본다
+    gL = 0.0 if (prof["contrast"] and achromatic_extreme) else _gap(m["L"], prof["L"])
+    gC = 0.0 if (prof["contrast"] and achromatic_extreme) else _gap(m["C"], prof["C"])
+    L_pts = _PTS_L - 2 * _PTS_L * min(1.0, abs(gL) / 25)
+    C_pts = _PTS_C - 2 * _PTS_C * min(1.0, abs(gC) / 20)
+    # 범위를 조금 벗어나 가점이 줄기만 하면 '무난', 감점으로 넘어가면 '다름' — 판정과 점수 부호가 항상 같다
+    L_match = "good" if gL == 0 else "neutral" if L_pts > -1 else "bad"
+    C_match = "good" if gC == 0 else "neutral" if C_pts > -1 else "bad"
+
+    # 4) 내 팔레트와의 거리 — 워스트와 닮았으면 베스트와 닮았어도 감점이 우선 (사면 후회할 쪽을 막는다)
+    nb = _nearest_palette(item_hex, user_tone.get("bestColors", []))
+    nw = _nearest_palette(item_hex, user_tone.get("worstColors", []))
+    closeness = lambda d: min(1.0, (_NEAR_PALETTE - d) / (_NEAR_PALETTE - _SAME_PALETTE))  # noqa: E731
+    pal_pts, pal_tag = 0.0, None
+    if nw and nw["deltaE"] < _NEAR_PALETTE:
+        pal_pts, pal_tag = -_PTS_WORST * closeness(nw["deltaE"]), "피해야 할 색상과 유사"
+    elif nb and nb["deltaE"] < _NEAR_PALETTE:
+        pal_pts, pal_tag = _PTS_BEST * closeness(nb["deltaE"]), "어울리는 색상과 유사"
+
+    raw = 50 + (temp_pts + L_pts + C_pts + pal_pts) * weight
+    tags = [t for t in (pal_tag, temp_tag) if t]
+    tags.append({"good": "명도 조화", "neutral": "명도 무난", "bad": "명도 차이"}[L_match])
+    tags.append({"good": "채도 조화", "neutral": "채도 무난", "bad": "채도 차이"}[C_match])
+    return {
+        "metrics": m, "profile": prof, "weight": weight, "raw": raw, "tags": tags,
+        "temp": (temp_pts * weight, temp_match), "L": (L_pts * weight, L_match, gL),
+        "C": (C_pts * weight, C_match, gC), "palette": (pal_pts * weight, pal_tag),
+        "nearestBest": nb, "nearestWorst": nw,
+    }
+
+
+# 점수 끝부분을 부드럽게 눌러 100·0점에 몰리지 않게 한다.
+# 20~88점 사이는 원점수 그대로(잘 어울림 75 / 애매함 50 기준은 그대로), 바깥은 갈수록 덜 오르고 덜 내려간다 → 대략 6~97점
+_SOFT_HI, _SOFT_HI_ROOM, _SOFT_HI_SPAN = 88.0, 9.0, 12.0
+_SOFT_LO, _SOFT_LO_ROOM, _SOFT_LO_SPAN = 20.0, 14.0, 15.0
+
+
+def _to_score(raw: float) -> int:
+    if raw > _SOFT_HI:
+        v = _SOFT_HI + _SOFT_HI_ROOM * (1 - math.exp(-(raw - _SOFT_HI) / _SOFT_HI_SPAN))
+    elif raw < _SOFT_LO:
+        v = _SOFT_LO - _SOFT_LO_ROOM * (1 - math.exp(-(_SOFT_LO - raw) / _SOFT_LO_SPAN))
+    else:
+        v = raw
+    return max(0, min(100, round(v)))
+
+
+def _fit_label(score: int) -> str:
+    return "잘 어울림" if score >= 75 else ("애매함" if score >= 50 else "비추천")
+
+
+def _score_fit(features: Dict, category: str, user_tone: Optional[Dict]) -> Dict:
     if not user_tone:
         return {"score": 60, "fit": "애매함", "reasonTags": ["사용자 톤 정보 없음"]}
-
-    weight = _CATEGORY_WEIGHT.get(category, 0.5)
-    score = 50.0
-    tags: List[str] = []
-
-    user_ut = user_tone.get("undertone", "neutral")
+    bd = _fit_breakdown(_hex_to_rgb(features["dominantHex"]), category, user_tone)
+    raw = round(bd["raw"], 1)  # 0~100으로 자르기 전 값 — 둘 다 100점일 때 어느 쪽이 더 맞는지 가르는 데 쓴다
+    score = _to_score(bd["raw"])
     best = _palette_hexes(user_tone.get("bestColors", []))
-    worst = _palette_hexes(user_tone.get("worstColors", []))
+    return {"score": score, "fit": _fit_label(score), "reasonTags": bd["tags"], "altColors": best[:3], "rawScore": raw}
 
-    # 1) best/worst 색상 거리
-    best_d = _min_color_dist(item_hex, best)
-    worst_d = _min_color_dist(item_hex, worst)
 
-    # Delta-E 기준: ~2.3 = JND, ~10 = 비슷, ~25 = 눈에 띄게 다름
-    if worst_d is not None and worst_d < 25:
-        score -= 35
-        tags.append("피해야 할 색상과 유사")
-    elif best_d is not None and best_d < 22:
-        score += 30
-        tags.append("어울리는 색상과 유사")
-
-    # 2) 언더톤
-    ut_map = {"웜톤": "warm", "쿨톤": "cool"}
-    user_ut_en = ut_map.get(user_ut, user_ut)
-
-    if user_ut_en == "neutral" or item_ut == "neutral":
-        score += 5
-        tags.append("중립 계열")
-    elif user_ut_en == item_ut:
-        score += 20
-        tags.append("언더톤 조화")
-    else:
-        penalty = 18 if category in {"상의", "원피스", "아우터"} else 8
-        score -= penalty
-        tags.append("언더톤 불일치")
-
-    # 3) 명도
-    user_val = user_tone.get("value", "mid")
-    if user_val == item_val:
-        score += 12
-        tags.append("명도 조화")
-    elif abs(["light", "mid", "deep"].index(user_val) - ["light", "mid", "deep"].index(item_val)) == 1:
-        score += 4
-        tags.append("명도 무난")
-    else:
-        score -= 8
-        tags.append("명도 차이")
-
-    # 4) 채도
-    user_chr = user_tone.get("chroma", "soft")
-    if user_chr == item_chr:
-        score += 10
-        tags.append("채도 조화")
-    else:
-        score -= 6
-        tags.append("채도 차이")
-
-    # 가중치 적용
-    score = 50 + (score - 50) * weight
-    score = max(0, min(100, round(score)))
-
-    fit = "잘 어울림" if score >= 75 else ("애매함" if score >= 50 else "비추천")
-
-    return {"score": score, "fit": fit, "reasonTags": tags, "altColors": best[:3]}
+def _describe_rgb(rgb: Tuple[int, int, int]) -> Dict[str, str]:
+    """점수 기준과 같은 숫자로 옷 색의 명도·채도·언더톤 분류 (화면·설명 문구가 점수와 어긋나지 않게)."""
+    m = _color_metrics(rgb)
+    return {
+        "value": "light" if m["L"] >= 70 else "deep" if m["L"] < 40 else "mid",
+        "chroma": "clear" if m["C"] >= 30 else "soft",
+        "undertoneHint": "warm" if m["warmth"] >= _NEUTRAL_WARMTH else "cool" if m["warmth"] <= -_NEUTRAL_WARMTH else "neutral",
+    }
 
 
 # ── AI: 카테고리 분류 (옷 종류만 판단) ──
 
-def _classify_category_ai(image_b64: str) -> Dict[str, str]:
-    """이미지에서 옷의 카테고리와 아이템명만 판단. 색상은 판단하지 않음."""
+def _sanitize_variants(raw) -> List[Dict[str, Any]]:
+    """AI가 돌려준 색상 옵션 목록 정리 — 이름·헥스가 유효한 것만, 최대 8개, 이름 중복 제거."""
+    out: List[Dict[str, Any]] = []
+    seen = set()
+    if not isinstance(raw, list):
+        return out
+    for v in raw:
+        if not isinstance(v, dict):
+            continue
+        name = str(v.get("name", "")).strip()[:20]
+        hex_val = str(v.get("hex", "")).strip().upper()
+        if not name or not re.match(r"^#[0-9A-F]{6}$", hex_val) or name in seen:
+            continue
+        box = v.get("box")
+        if not (isinstance(box, list) and len(box) == 4 and all(isinstance(n, (int, float)) for n in box)):
+            box = None
+        seen.add(name)
+        out.append({"name": name, "hex": hex_val, "box": box})
+        if len(out) >= 8:
+            break
+    return out
+
+
+def _classify_category_ai(image_b64: str) -> Dict[str, Any]:
+    """이미지에서 옷의 카테고리·아이템명을 판단하고, 같은 옷의 색상 옵션이 여러 개 보이면 목록으로 돌려준다."""
     img_bytes = base64.b64decode(_strip_b64_header(image_b64))
     prompt = """이미지에서 옷(의류)의 종류를 판단하세요.
 
 규칙:
-- 옷의 카테고리와 구체적인 아이템명만 판단하세요.
-- 색상은 판단하지 마세요.
+- 옷의 카테고리와 구체적인 아이템명을 판단하세요.
 - 사람이 입고 있는 경우, 가장 눈에 띄는 의류 아이템 1개를 선택하세요.
 - 옷만 있는 사진이면 해당 옷을 판단하세요.
 
+색상 옵션:
+- 쇼핑몰 상세컷처럼 '같은 디자인의 옷이 여러 색상으로 나란히' 있으면 variants에 색상마다 하나씩 모두 적으세요.
+- 사진 안에 색상 이름 글자(예: 아이보리, 크림, 스카이블루, 네이비)가 있으면 그 이름을 그대로 name에 쓰세요. 없으면 한국어 색 이름을 붙이세요.
+- hex는 그 옷 원단의 실제 색(배경·그림자 제외) 추정값, box는 그 옷의 위치 [ymin, xmin, ymax, xmax] (0~1000 정규화).
+- 색이 한 가지뿐이거나 서로 다른 옷이 섞여 있으면 variants는 빈 배열 []로 두세요.
+
 카테고리 목록: 상의, 하의, 아우터, 원피스, 신발, 악세서리, 기타
 
-JSON 형식: {"category": "카테고리", "label": "구체적 아이템명 (예: 니트, 슬랙스, 트렌치코트, 플리츠스커트)"}"""
+JSON 형식: {"category": "카테고리", "label": "구체적 아이템명 (예: 니트, 슬랙스, 트렌치코트, 플리츠스커트)", "variants": [{"name": "색 이름", "hex": "#RRGGBB", "box": [ymin, xmin, ymax, xmax]}]}"""
 
     res = _get_client().models.generate_content(
         model=MODEL,
@@ -902,21 +1066,286 @@ JSON 형식: {"category": "카테고리", "label": "구체적 아이템명 (예:
             types.Part.from_text(text=prompt),
         ])],
         config=types.GenerateContentConfig(
-            temperature=0.1, max_output_tokens=200,
+            temperature=0.1, max_output_tokens=900,
             thinking_config=types.ThinkingConfig(thinking_budget=0),
             response_mime_type="application/json",
         ),
     )
     result = _parse_json_response(res.text)
     if not result:
-        return {"category": "기타", "label": "기타 아이템"}
+        return {"category": "기타", "label": "기타 아이템", "variants": []}
     cat = result.get("category", "기타")
     if cat not in _CATEGORY_WEIGHT:
         cat = "기타"
+    variants = _sanitize_variants(result.get("variants"))
     return {
         "category": cat,
         "label": result.get("label", "기타 아이템"),
+        # 옵션이 1개면 의미 없음 → 단일 색 경로로
+        "variants": variants if len(variants) >= 2 else [],
     }
+
+
+# ── 색상 옵션(여러 색) 분석 ──
+
+def _features_from_rgb(rgb: Tuple[int, int, int], name: Optional[str] = None) -> Dict[str, Any]:
+    """대표색 하나로 점수 계산에 필요한 특징(명도·채도·언더톤)을 만든다."""
+    return {"dominantColor": name or _nearest_color_name(rgb), "dominantHex": _rgb_to_hex(rgb), **_describe_rgb(rgb)}
+
+
+def _variant_rgb(img_bgr: np.ndarray, box: Optional[list], fallback_hex: str) -> Tuple[int, int, int]:
+    """옵션 옷의 위치(box)에서 몸판 가운데를 잘라 중앙값 색을 낸다.
+    잘라낸 곳이 배경과 거의 같으면(박스가 빗나감) AI가 추정한 헥스를 쓴다."""
+    fallback = _hex_to_rgb(fallback_hex)
+    if not box:
+        return fallback
+    h, w = img_bgr.shape[:2]
+    ymin, xmin, ymax, xmax = [max(0.0, min(1000.0, float(n))) / 1000.0 for n in box]
+    if ymax - ymin < 0.05 or xmax - xmin < 0.05:
+        return fallback
+    # 단추·라벨·소매를 피해 몸판 가운데(가로 30~45%, 세로 30~60%)만 본다
+    bh, bw = (ymax - ymin) * h, (xmax - xmin) * w
+    y1, y2 = int(ymin * h + bh * 0.30), int(ymin * h + bh * 0.60)
+    x1, x2 = int(xmin * w + bw * 0.22), int(xmin * w + bw * 0.42)
+    patch = img_bgr[y1:y2, x1:x2]
+    if patch.size == 0 or patch.shape[0] < 3 or patch.shape[1] < 3:
+        return fallback
+    b, g, r = (int(x) for x in np.median(patch.reshape(-1, 3), axis=0))
+    rgb = (r, g, b)
+    # 배경색(네 모서리 중앙값)과 거의 같으면 박스가 빗나간 것
+    corners = np.array([img_bgr[0, 0], img_bgr[0, w - 1], img_bgr[h - 1, 0], img_bgr[h - 1, w - 1]])
+    cb, cg, cr = (int(x) for x in np.median(corners, axis=0))
+    if _delta_e(rgb, (cr, cg, cb)) < 3:
+        return fallback
+    return rgb
+
+
+def _row_hints(bd: Dict[str, Any]) -> Dict[str, str]:
+    """항목마다 '그래서 얼굴에 어떻게 보이는지' 한 줄."""
+    prof = bd["profile"]
+    _, tm = bd["temp"]
+    _, lm, gL = bd["L"]
+    _, cm, gC = bd["C"]
+    if tm == "good":
+        temp = "같은 온도라 얼굴이 맑아 보여요"
+    elif tm == "bad":
+        temp = ("노란기가 돌아 얼굴이 누렇게 보이기 쉬워요" if prof["temp"] < 0
+                else "푸른기가 돌아 얼굴이 창백해 보이기 쉬워요")
+    else:
+        temp = "온도감이 약한 색이라 누구에게나 무난해요"
+    if lm == "good":
+        light = "딱 맞는 밝기예요"
+    elif gL < 0:
+        light = "어두워서 얼굴이 무거워 보일 수 있어요" if lm == "bad" else "조금만 더 밝으면 더 좋아요"
+    else:
+        light = "너무 연해서 얼굴이 흐려 보일 수 있어요" if lm == "bad" else "조금만 더 깊은 색이면 더 좋아요"
+    if cm == "good":
+        chroma = "딱 맞는 선명도예요"
+    elif gC > 0:
+        chroma = "너무 선명해서 옷이 얼굴보다 먼저 보여요" if cm == "bad" else "조금만 덜 선명하면 더 좋아요"
+    else:
+        chroma = "탁해서 얼굴이 생기 없어 보일 수 있어요" if cm == "bad" else "조금만 더 맑으면 더 좋아요"
+    return {"undertone": temp, "value": light, "chroma": chroma}
+
+
+def _range_word(rng: Tuple[float, float], kind: str) -> str:
+    lo, hi = rng
+    if kind == "L":
+        return "밝은 색" if lo >= 55 else "깊은 색" if hi <= 60 else "중간 밝기"
+    return "선명한 색" if lo >= 25 else "부드러운 색" if hi <= 40 else "중간 선명도"
+
+
+def _tuned_suggestion(rgb: Tuple[int, int, int], name: str, category: str, user_tone: Dict,
+                      bd: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """'이 색을 어떻게 바꾸면 내 톤에 맞는지' — 같은 색 계열에서 밝기·선명도만 내 범위로 옮겨 본다.
+    온도감이 반대면 계열 자체가 안 맞으니 가장 가까운 베스트 컬러를 권한다."""
+    score = _to_score(bd["raw"])
+    if bd["temp"][1] == "bad":
+        nb = bd["nearestBest"]
+        if not nb:
+            return None
+        return {"kind": "palette", "hex": nb["hex"], "name": nb["name"],
+                "text": f"온도감이 반대라 밝기·선명도만 바꿔선 맞추기 어려워요. 비슷한 옷을 '{nb['name']}' 계열로 찾아보세요."}
+    gL, gC = bd["L"][2], bd["C"][2]
+    if gL == 0 and gC == 0:
+        return None
+    m, prof = bd["metrics"], bd["profile"]
+    lo, hi = prof["L"]
+    L2 = min(max(m["L"], lo + 3), hi - 3)
+    clo, chi = prof["C"]
+    C2 = m["C"] if m["C"] < 6 else min(max(m["C"], clo + 2), chi - 2)  # 무채색은 색을 입히지 않는다
+    hr = math.radians(m["h"])
+    rgb2 = _lab_to_rgb((L2, C2 * math.cos(hr), C2 * math.sin(hr)))
+    new_score = _to_score(_fit_breakdown(rgb2, category, user_tone)["raw"])
+    if new_score < score + 8:
+        return None
+    adj, how = [], []
+    if gL < 0:
+        adj.append("밝은"); how.append("더 밝게")
+    elif gL > 0:
+        adj.append("깊은"); how.append("더 깊게")
+    if gC > 0 and C2 != m["C"]:
+        adj.append("부드러운"); how.append("덜 선명하게")
+    elif gC < 0 and C2 != m["C"]:
+        adj.append("맑은"); how.append("더 맑게")
+    if not adj:
+        return None
+    if m["C"] < 6:  # 무채색은 '밝은 블랙'이 아니라 다른 이름(그레이 등)으로 부른다
+        other = _nearest_color_name(rgb2)
+        if other != name:
+            return {"kind": "tuned", "hex": _rgb_to_hex(rgb2), "name": other, "score": new_score,
+                    "text": f"{name} 대신 {other}처럼 {'·'.join(how)} 고르면 {new_score}점까지 올라가요."}
+    return {"kind": "tuned", "hex": _rgb_to_hex(rgb2), "name": f"{'·'.join(adj)} {name}", "score": new_score,
+            "text": f"같은 {name} 계열이라도 {'·'.join(how)} 고르면 {new_score}점까지 올라가요."}
+
+
+def _tone_compare(features: Dict, user_tone: Optional[Dict], category: str = "상의") -> Optional[Dict[str, Any]]:
+    """'내 톤 vs 이 옷 색' — 항목별 위치(눈금)·내 범위·가감점·한 줄 해설. 계산은 _score_fit과 같다."""
+    if not user_tone:
+        return None
+    rgb = _hex_to_rgb(features["dominantHex"])
+    bd = _fit_breakdown(rgb, category, user_tone)
+    m, prof = bd["metrics"], bd["profile"]
+    hints = _row_hints(bd)
+    w = m["warmth"]
+    c_pos = lambda c: round(min(100.0, c / 90 * 100), 1)  # noqa: E731 — 선명도 90 이상은 끝에 붙인다
+    rows = [
+        {"key": "undertone", "label": "온도감", "left": "차가움", "right": "따뜻함",
+         "item": "따뜻한 편" if w >= _NEUTRAL_WARMTH else "차가운 편" if w <= -_NEUTRAL_WARMTH else "중립",
+         "user": {1: "웜톤", -1: "쿨톤"}.get(prof["temp"], "중립"),
+         "pos": round((w + 1) * 50, 1), "range": {1: [60, 100], -1: [0, 40]}.get(prof["temp"], [30, 70]),
+         "match": bd["temp"][1], "points": round(bd["temp"][0]), "hint": hints["undertone"]},
+        {"key": "value", "label": "밝기", "left": "어두움", "right": "밝음",
+         "item": "밝은 편" if m["L"] >= 70 else "어두운 편" if m["L"] < 40 else "중간",
+         "user": _range_word(prof["L"], "L"),
+         "pos": m["L"], "range": list(prof["L"]),
+         "match": bd["L"][1], "points": round(bd["L"][0]), "hint": hints["value"]},
+        {"key": "chroma", "label": "선명도", "left": "부드러움", "right": "선명함",
+         "item": "선명한 편" if m["C"] >= 30 else "부드러운 편" if m["C"] < 15 else "중간",
+         "user": _range_word(prof["C"], "C"),
+         "pos": c_pos(m["C"]), "range": [c_pos(prof["C"][0]), c_pos(prof["C"][1])],
+         "match": bd["C"][1], "points": round(bd["C"][0]), "hint": hints["chroma"]},
+    ]
+    nb = bd["nearestBest"] if bd["nearestBest"] and bd["nearestBest"]["deltaE"] < _NEAR_PALETTE else None
+    nw = bd["nearestWorst"] if bd["nearestWorst"] and bd["nearestWorst"]["deltaE"] < _NEAR_PALETTE else None
+    pal_pts, pal_tag = bd["palette"]
+    weight = bd["weight"]
+    return {
+        "season": user_tone.get("season", ""),
+        "rows": rows,
+        "nearestBest": nb,
+        "nearestWorst": nw,
+        "palettePoints": round(pal_pts),
+        "weight": weight,
+        "weightNote": (f"{category}는 얼굴에서 떨어져 있어 색 영향이 {round(weight * 100)}%만 반영돼요."
+                       if weight < 1 else ""),
+        "suggestion": _tuned_suggestion(rgb, features.get("dominantColor") or _nearest_color_name(rgb),
+                                        category, user_tone, bd),
+    }
+
+
+def tone_key(user_tone: Optional[Dict]) -> str:
+    """점수에 영향을 주는 톤 값만 모아 만든 짧은 지문. 옷장 옷이 어느 톤 기준으로 매겨졌는지 비교하는 데 쓴다."""
+    if not user_tone:
+        return ""
+    basis = {
+        "season": user_tone.get("season", ""), "undertone": user_tone.get("undertone", ""),
+        "brightness": user_tone.get("brightness", ""), "saturation": user_tone.get("saturation", ""),
+        "best": _palette_hexes(user_tone.get("bestColors", [])),
+        "worst": _palette_hexes(user_tone.get("worstColors", [])),
+    }
+    return hashlib.sha1(json.dumps(basis, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:12]
+
+
+_EXPLAIN_CACHE: Dict[tuple, Dict[str, str]] = {}
+_EXPLAIN_CACHE_MAX = 256
+
+
+def explain_item(color_hex: str, color_name: str, category: str, label: str, user_tone: Dict) -> Dict[str, Any]:
+    """이미 분석한 옷의 설명을 지금 톤 기준으로 AI가 다시 쓴다 (톤을 바꾼 뒤 상세 창을 열 때).
+    점수는 rescore_item과 같은 계산, 설명만 AI. 같은 톤·같은 옷이면 저장해 둔 설명을 다시 쓴다."""
+    rgb = _hex_to_rgb(color_hex)
+    name = color_name or _nearest_color_name(rgb)
+    key = (tone_key(user_tone), color_hex.upper(), category, label, name)
+    features = {"dominantColor": name, "dominantHex": color_hex.upper(), "secondaryColor": "", **_describe_rgb(rgb)}
+    fit = _score_fit(features, category, user_tone)
+    fit["toneCompare"] = _tone_compare(features, user_tone, category)
+    if key not in _EXPLAIN_CACHE:
+        fb = _generate_feedback_ai(features, {"category": category, "label": label}, fit, user_tone)
+        if not fb.get("headline") or fb["headline"].startswith("분석은 완료했지만"):
+            raise RuntimeError("설명 생성 실패")
+        if len(_EXPLAIN_CACHE) >= _EXPLAIN_CACHE_MAX:
+            _EXPLAIN_CACHE.pop(next(iter(_EXPLAIN_CACHE)))
+        _EXPLAIN_CACHE[key] = {"headline": fb["headline"], "reason": fb.get("reason", ""), "tip": fb.get("tip", "")}
+    return {"score": fit["score"], "fit": fit["fit"], "reasonTags": fit["reasonTags"], **_EXPLAIN_CACHE[key]}
+
+
+_FIT_VERDICT = {"잘 어울림": "잘 맞아요", "애매함": "무난하지만 베스트는 아니에요", "비추천": "잘 받지 않아요"}
+
+
+def rescore_item(color_hex: str, color_name: str, category: str, user_tone: Dict) -> Dict[str, Any]:
+    """이미 분석한 옷을 사진 없이 새 톤 기준으로 다시 매긴다 (톤을 바꿨을 때 옷장 전체 갱신용).
+    점수는 처음 분석과 같은 계산(_fit_breakdown)이고, 설명은 AI 없이 같은 근거로 만든다."""
+    rgb = _hex_to_rgb(color_hex)
+    name = color_name or _nearest_color_name(rgb)
+    bd = _fit_breakdown(rgb, category, user_tone)
+    score = _to_score(bd["raw"])
+    fit = _fit_label(score)
+    season = str(user_tone.get("season", "") or "내 톤")
+    headline = f"{name}{_josa(name, '은', '는')} {season}에 {_FIT_VERDICT[fit]}"
+
+    # 점수를 가장 크게 움직인 항목으로 이유 한 줄
+    hints = _row_hints(bd)
+    pal_pts, pal_tag = bd["palette"]
+    cands = [(abs(bd["temp"][0]), "undertone"), (abs(bd["L"][0]), "value"), (abs(bd["C"][0]), "chroma")]
+    if pal_tag:
+        cands.append((abs(pal_pts), "palette"))
+    top = max(cands)[1]
+    if top == "palette":
+        if pal_pts < 0:
+            nw = bd["nearestWorst"]["name"]
+            reason = f"피해야 할 색 '{nw}'{_josa(nw, '과', '와')} 비슷해서 점수가 많이 깎였어요."
+        else:
+            nb = bd["nearestBest"]["name"]
+            reason = f"잘 받는 색 '{nb}'{_josa(nb, '과', '와')} 비슷해서 얼굴이 맑아 보여요."
+    else:
+        label = {"undertone": "온도감", "value": "밝기", "chroma": "선명도"}[top]
+        reason = f"{label}: {hints[top]}."
+    sug = _tuned_suggestion(rgb, name, category, user_tone, bd)
+    tip = sug["text"] if sug else ""
+    return {"score": score, "fit": fit, "reasonTags": bd["tags"], "headline": headline,
+            "reason": reason, "tip": tip, "suggestion": tip}
+
+
+def _josa(word: str, with_final: str, without_final: str) -> str:
+    """받침 유무로 조사 고르기 ('크림'+이 / '네이비'+가)."""
+    ch = word[-1] if word else ""
+    if "가" <= ch <= "힣":
+        return with_final if (ord(ch) - 0xAC00) % 28 else without_final
+    return f"{with_final}({without_final})"
+
+
+def _variant_summary(variants: List[Dict[str, Any]], season: str) -> str:
+    """색상 옵션 결과를 한 문장으로 — LLM 없이 점수로 만들어 항상 정확하게."""
+    best = variants[0]
+    bn = best["name"]
+    who = f"{season}인 나" if season else "내 톤"
+    n = len(variants)
+    if best["score"] >= 75:
+        head = f"{n}가지 색 중 {who}에게는 '{bn}'{_josa(bn, '이', '가')} 가장 잘 맞아요 ({best['score']}점)."
+        others = [v for v in variants[1:] if v["score"] >= 75]
+        if others:
+            on = others[0]["name"]
+            head += f" '{on}'도 잘 받아요 ({others[0]['score']}점)."
+    elif best["score"] >= 50:
+        head = f"{n}가지 색 중 확실히 잘 받는 색은 없어요. 고른다면 '{bn}'{_josa(bn, '이', '가')} 가장 나아요 ({best['score']}점)."
+    else:
+        return f"{n}가지 색 모두 {who}의 톤과 충돌해요. 그나마 '{bn}'{_josa(bn, '이', '가')} 가장 덜해요 ({best['score']}점)."
+    worst = variants[-1]
+    if worst["score"] < 50:
+        wn = worst["name"]
+        head += f" '{wn}'{_josa(wn, '은', '는')} 피하세요 ({worst['score']}점)."
+    return head
 
 
 # ── AI: 색상 검증 (OpenCV 추출 결과를 이미지와 대조) ──
@@ -980,8 +1409,34 @@ def _generate_feedback_ai(features: Dict, ai_meta: Dict, fit: Dict, user_tone: O
 - 피해야 할 색상: {", ".join(worst_names)}"""
 
     alt_names = [_nearest_color_name(_hex_to_rgb(c)) for c in fit.get("altColors", []) if c]
+
+    # 코드가 계산한 항목별 근거 — 해설이 점수와 다른 말을 하지 않도록 그대로 넘긴다
+    tc = fit.get("toneCompare") or {}
+    evidence = ""
+    if tc.get("rows"):
+        lines = [f"- {r['label']}: 옷은 {r['item']}, 나는 {r['user']}가 맞음 → {r['points']:+d}점 ({r['hint']})" for r in tc["rows"]]
+        if tc.get("nearestWorst"):
+            lines.append(f"- 내 워스트 컬러 '{tc['nearestWorst']['name']}'와 비슷함 → {tc.get('palettePoints', 0):+d}점")
+        elif tc.get("nearestBest"):
+            lines.append(f"- 내 베스트 컬러 '{tc['nearestBest']['name']}'와 비슷함 → {tc.get('palettePoints', 0):+d}점")
+        if tc.get("weightNote"):
+            lines.append(f"- {tc['weightNote']}")
+        sug = tc.get("suggestion")
+        if sug:
+            lines.append(f"- 개선 방향: {sug['text']}")
+        evidence = "\n[점수 근거 — 코드 계산, 이 내용과 어긋나는 말 금지]\n" + "\n".join(lines)
     score = fit.get("score", 50)
     fit_label = fit.get("fit", "애매함")
+
+    variants = fit.get("variants") or []
+    variant_ctx = ""
+    if variants:
+        listing = ", ".join(f"{v['name']} {v['score']}점({v['fit']})" for v in variants)
+        variant_ctx = f"""
+[색상 옵션 — 같은 디자인, {len(variants)}가지 색]
+- 점수 높은 순: {listing}
+- 아래 '주요 색상'은 이 중 가장 잘 맞는 '{variants[0]['name']}' 기준입니다.
+- headline에는 반드시 추천 색 이름('{variants[0]['name']}')을 넣고, reason에는 피해야 할 색이 있으면 그 이름과 이유를 짧게 넣으세요."""
 
     prompt = f"""당신은 PaletteFit의 옷 분석 결과 해설자입니다. 옷의 톤 궁합 분석 결과를 사용자에게 자연어로 풀어줍니다 (코디 추천 아님).
 분석 결과를 단순 설명하지 말고, 사용자가 다음에 무엇을 하면 좋을지까지 제안하세요.
@@ -992,17 +1447,20 @@ def _generate_feedback_ai(features: Dict, ai_meta: Dict, fit: Dict, user_tone: O
 - 주요 색상: {features.get("dominantColor")} ({features.get("dominantHex")})
 - 보조 색상: {features.get("secondaryColor")}
 - 명도: {features.get("value")}, 채도: {features.get("chroma")}, 언더톤: {features.get("undertoneHint")}
+{variant_ctx}
 
 [판정]
 - 적합도: {fit_label} (점수: {score}/100)
 - 판단 근거: {", ".join(fit.get("reasonTags", []))}
 - 추천 대체 색상: {", ".join(alt_names)}
+{evidence}
 
 [출력 규칙]
 - headline: 이 아이템이 잘 맞는지 한 줄 판단 (예: "톤은 맞지만 베스트는 아니에요", "이 아이템은 지금 톤에 잘 맞아요")
-- reason: 왜 그렇게 판단했는지 핵심 이유 1문장 (색·채도·명도·톤 거리 등)
+- reason: 왜 그렇게 판단했는지 핵심 이유 1문장 — [점수 근거]에서 점수를 가장 크게 움직인 항목을 골라, 얼굴에 어떻게 보이는지로 설명
 - tip: 이 아이템 색상에 대한 톤 관점의 짧은 메모 1문장 (코디 조합이나 매치 제안 금지)
 - nextAction: 사용자가 다음에 할 수 있는 행동 제안 1문장 (예: "옷장에 추가됐으니 비슷한 색의 다른 옷도 확인해보세요" — 코디 추천 금지)
+- headline과 reason에는 옷 색 이름과 사용자 시즌 이름을 직접 쓰세요 (예: "스카이블루는 여름 쿨톤에 잘 맞아요"). '이 색'처럼 뭉뚱그리지 마세요.
 - 문장은 짧고 단정하게. 블로그체, 과한 감탄 금지.
 - 반드시 반말(~해요, ~에요) 체로 작성.
 
@@ -1047,11 +1505,17 @@ def analyze_clothing(image_base64: str, user_tone: dict | None = None) -> dict:
     # 0) 이미지 리사이즈 (한 번만)
     resized_b64 = resize_image_base64(image_base64)
 
-    # 1) AI 카테고리 분류 (옷 종류만, 먼저 실행)
+    # 1) AI 카테고리 분류 (옷 종류 + 색상 옵션, 먼저 실행)
     try:
         ai_meta = _classify_category_ai(resized_b64)
     except Exception:
-        ai_meta = {"category": "기타", "label": "기타 아이템"}
+        ai_meta = {"category": "기타", "label": "기타 아이템", "variants": []}
+
+    # 내 톤의 '잘 받는 범위'(온도감·밝기·선명도)는 _tone_profile이 시즌·밝기·선명도 판정에서 만든다
+
+    # 1-b) 같은 옷의 색상 옵션이 여러 개 → 색마다 따로 점수를 매기고 가장 잘 맞는 색을 대표로
+    if ai_meta.get("variants"):
+        return _analyze_variants(resized_b64, ai_meta, user_tone)
 
     # 2) 카테고리 기반 OpenCV 색상 추출
     try:
@@ -1075,37 +1539,25 @@ def analyze_clothing(image_base64: str, user_tone: dict | None = None) -> dict:
             label=ai_meta["label"],
         )
         ai_color_name = color_check.get("color", "")
-        if ai_color_name and ai_color_name != features["dominantColor"]:
-            # AI가 보정한 색상의 RGB 찾기
-            ai_rgb = None
-            for name, rgb in _COLOR_PALETTE:
-                if name == ai_color_name:
-                    ai_rgb = rgb
-                    break
-            if ai_rgb:
+        ai_rgb = dict(_COLOR_PALETTE).get(ai_color_name) if ai_color_name else None
+        if ai_rgb and ai_color_name != features["dominantColor"]:
+            measured = _hex_to_rgb(features["dominantHex"])
+            if _delta_e2000(_rgb_to_lab(measured), _rgb_to_lab(ai_rgb)) > 18:
+                # 사진에서 잰 색이 AI가 본 색과 전혀 다름 → 배경·그림자를 잘못 잡은 것. AI 색으로 교체
+                features.update(_features_from_rgb(ai_rgb, ai_color_name))
+            else:
+                # 같은 계열 → 실제로 잰 색(미묘한 밝기·채도)은 살리고 이름만 AI 판단을 따른다
                 features["dominantColor"] = ai_color_name
-                features["dominantHex"] = _rgb_to_hex(ai_rgb)
-                ai_bgr = np.array([[[ai_rgb[2], ai_rgb[1], ai_rgb[0]]]], dtype=np.uint8)
-                ai_hsv = cv2.cvtColor(ai_bgr, cv2.COLOR_BGR2HSV)[0][0]
-                features["undertoneHint"] = _classify_undertone(float(ai_hsv[0]), ai_rgb)
-                features["value"] = _classify_value(float(ai_hsv[2]))
-                features["chroma"] = _classify_chroma(float(ai_hsv[1]))
     except Exception:
         pass  # 색상 검증 실패 시 OpenCV 결과 그대로 사용
 
-    # 4) 코드 기반 점수 계산
-    if user_tone and "value" not in user_tone:
-        season = user_tone.get("season", "")
-        if "봄" in season or "여름" in season:
-            user_tone["value"] = "light"
-        else:
-            user_tone["value"] = "deep"
-        if "봄" in season or "겨울" in season:
-            user_tone["chroma"] = "clear"
-        else:
-            user_tone["chroma"] = "soft"
+    # 점수와 같은 기준으로 명도·채도·언더톤 분류를 맞춘다 (설명 문구가 점수와 어긋나지 않게)
+    features.update(_describe_rgb(_hex_to_rgb(features["dominantHex"])))
 
+    # 4) 코드 기반 점수 계산 + 항목별 근거
     fit_result = _score_fit(features, ai_meta["category"], user_tone)
+    tone_compare = _tone_compare(features, user_tone, ai_meta["category"])
+    fit_result["toneCompare"] = tone_compare
 
     # 5) AI 에이전트형 브리핑 생성
     try:
@@ -1128,6 +1580,60 @@ def analyze_clothing(image_base64: str, user_tone: dict | None = None) -> dict:
         "tip": feedback["tip"],
         "nextAction": feedback["nextAction"],
         "altColors": fit_result.get("altColors", []),
+        "toneCompare": tone_compare,
+    }
+
+
+def _analyze_variants(resized_b64: str, ai_meta: Dict, user_tone: Optional[Dict]) -> dict:
+    """색상 옵션별 점수 → 가장 잘 맞는 색을 대표 결과로. 색 검증 AI 호출은 생략 (분류 단계가 이미 색을 읽음)."""
+    img = _b64_to_bgr(resized_b64)
+    scored = []
+    for v in ai_meta["variants"]:
+        rgb = _variant_rgb(img, v.get("box"), v["hex"])
+        feats = _features_from_rgb(rgb, v["name"])
+        fit = _score_fit(feats, ai_meta["category"], user_tone)
+        scored.append({
+            "name": v["name"], "hex": feats["dominantHex"],
+            "score": fit["score"], "fit": fit["fit"], "reasonTags": fit["reasonTags"],
+            "toneCompare": _tone_compare(feats, user_tone, ai_meta["category"]),
+            "_features": feats, "_fit": fit,
+        })
+    # 점수 높은 순 — 같은 점수면 자르기 전 점수(언더톤까지 맞는 쪽)가 앞
+    scored.sort(key=lambda x: (-x["score"], -x["_fit"].get("rawScore", x["score"])))
+    best = scored[0]
+    features, fit_result = best["_features"], dict(best["_fit"])
+    fit_result["toneCompare"] = best["toneCompare"]
+    public = [{k: val for k, val in s.items() if not k.startswith("_")} for s in scored]
+    for i, p in enumerate(public):
+        p["recommended"] = i == 0 and p["score"] >= 50
+    fit_result["variants"] = public
+
+    try:
+        feedback = _generate_feedback_ai(features, ai_meta, fit_result, user_tone)
+    except Exception:
+        feedback = {"headline": "", "reason": "", "tip": "", "nextAction": ""}
+    summary = _variant_summary(public, (user_tone or {}).get("season", ""))
+    if not feedback.get("headline"):
+        feedback["headline"] = summary
+
+    return {
+        "category": ai_meta["category"],
+        "label": ai_meta["label"],
+        "color": features["dominantColor"],
+        "colorHex": features["dominantHex"],
+        "secondaryColor": "",
+        "secondaryHex": "",
+        "fit": fit_result["fit"],
+        "score": fit_result["score"],
+        "reasonTags": fit_result["reasonTags"],
+        "headline": feedback["headline"],
+        "reason": feedback["reason"],
+        "tip": feedback["tip"],
+        "nextAction": feedback["nextAction"],
+        "altColors": fit_result.get("altColors", []),
+        "toneCompare": best["toneCompare"],
+        "variants": public,
+        "variantSummary": summary,
     }
 
 
@@ -1149,7 +1655,7 @@ confidence 기준:
 - "낮음": 모호하지만 그래도 진행 — 사용자에게 결과 후 확인 옵션 줄 것"""
 
 
-def agent_decide(message: str, image_b64: str, has_tone: bool, user_tone: dict | None, history: list, closet_context: str = "") -> dict:
+def agent_decide(message: str, image_b64: str, has_tone: bool, user_tone: dict | None, history: list, closet_context: str = "", image_intent: str | None = None) -> dict:
     """AI Agent: Gemini function calling으로 이미지 의도를 판단한다."""
 
     tone_status = "미분석"
@@ -1159,6 +1665,12 @@ def agent_decide(message: str, image_b64: str, has_tone: bool, user_tone: dict |
     user_context = f"[사용자 상태]\n- 퍼스널 톤: {tone_status}\n"
     if closet_context:
         user_context += f"- {closet_context}\n"
+    intent_hint = {"tone": "얼굴 톤 분석", "clothing": "옷 궁합 분석"}.get(image_intent or "")
+    if intent_hint:
+        user_context += (
+            f"- 사용자가 업로드 메뉴에서 고른 의도: {intent_hint} "
+            "(강한 힌트. 단, 사진 피사체가 명백히 다르면 사진 기준으로 판단하고 reasoning에 그 이유를 밝힐 것)\n"
+        )
 
     contents = []
     for h in history[-12:]:
@@ -1199,15 +1711,16 @@ def agent_decide(message: str, image_b64: str, has_tone: bool, user_tone: dict |
             parameters=decision_params,
         ),
     ]
+    # 톤이 없어도 옷 도구는 노출 — 옷 사진을 톤 분석으로 잘못 보내지 않도록. (톤 없으면 서버가 톤 먼저 안내)
+    func_decls.append(types.FunctionDeclaration(
+        name="analyze_clothing",
+        description="옷/의류 사진과 사용자 퍼스널 톤의 궁합을 분석합니다. 사진의 주요 피사체가 옷(행거·평면샷·쇼핑몰 컷·옷 위주 착장샷)일 때 사용. 톤이 미분석이어도 피사체가 옷이면 이 도구를 고르세요.",
+        parameters=decision_params,
+    ))
     if has_tone:
         func_decls.append(types.FunctionDeclaration(
-            name="analyze_clothing",
-            description="옷/의류 사진과 사용자 퍼스널 톤의 궁합을 분석합니다. 사진의 주요 피사체가 옷 단독(행거·평면샷·쇼핑몰 컷)일 때 사용.",
-            parameters=decision_params,
-        ))
-        func_decls.append(types.FunctionDeclaration(
             name="find_better_color",
-            description="사용자가 '이 옷의 더 잘 어울리는 색을 찾아줘' 같이 색상 대안을 명시적으로 요청할 때 사용.",
+            description="옷 사진과 함께 '이 옷 다른 색은?', '더 잘 받는 색 찾아줘'처럼 색상 대안을 명시적으로 요청할 때 사용. 옷 분석 후 대안 색까지 이어서 제시합니다.",
             parameters=decision_params,
         ))
 
@@ -1265,9 +1778,9 @@ _AGENT_REFLECT_SYSTEM = """당신은 PaletteFit 에이전트의 후속 액션 �
 방금 옷 궁합 분석이 끝난 직후, 사용자가 추가로 알면 좋을 정보를 자율적으로 판단합니다.
 
 판단 원칙:
-1. 결과가 비추천(점수 < 40)이면 → 거의 항상 find_better_color (사용자가 다음에 뭘 입어야 할지 막막함)
-2. 결과가 잘 어울림(점수 >= 65)이고 옷장에 같은 카테고리·비슷한 색상이 이미 있으면 → suggest_closet_match (중복 구매 방지 안내)
-3. 결과가 애매함(40~64)이면 → no_chain (사용자 결정에 맡김 — 자동 권유는 과함)
+1. 결과가 비추천(점수 < 50)이면 → 거의 항상 find_better_color (사용자가 다음에 뭘 입어야 할지 막막함)
+2. 결과가 잘 어울림(점수 >= 75)이고 옷장에 같은 카테고리·비슷한 색상이 이미 있으면 → suggest_closet_match (중복 구매 방지 안내)
+3. 결과가 애매함(50~74)이면 → no_chain (사용자 결정에 맡김 — 자동 권유는 과함. 사용자는 버튼으로 대안 색을 직접 볼 수 있음)
 4. 옷장 정보가 없거나 비어있으면 → suggest_closet_match 절대 X
 5. 확신이 없거나 한 도구로 분명히 떨어지지 않으면 → no_chain (자동화는 신중히)
 
@@ -1398,42 +1911,64 @@ def find_alternative_colors_for_item(clothing_result: dict, user_tone: dict | No
     return out
 
 
+_SIMILAR_DELTA_E = 10.0  # 이 이하면 눈으로 봐도 "같은 계열 색" (라벤더↔하늘색 ≈ 13은 제외)
+_HEX_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
+
+
+def _field(ci, key: str, default=None):
+    """ClosetItem(pydantic)·dict 어느 쪽이든 같은 방식으로 값을 꺼낸다."""
+    return ci.get(key, default) if isinstance(ci, dict) else getattr(ci, key, default)
+
+
+# 같은 색의 표기 흔들림 (AI가 "머스타드"/"머스터드"처럼 다르게 부를 때)
+_COLOR_ALIASES = {"머스타드": "머스터드", "라이트 블루": "라이트블루", "스카이 블루": "스카이블루", "베이지색": "베이지"}
+
+
+def _norm_color(name: str) -> str:
+    name = (name or "").strip()
+    for a, b in _COLOR_ALIASES.items():
+        name = name.replace(a, b)
+    return name
+
+
+def _is_similar_color(item_hex: str, item_name: str, ci) -> bool:
+    """색 비교 — CIELAB Delta-E가 가깝거나(둘 다 hex가 있을 때), 색 이름이 같은 계열이면 비슷하다고 본다."""
+    ci_hex = _field(ci, "colorHex", "") or ""
+    if _HEX_RE.match(item_hex or "") and _HEX_RE.match(ci_hex):
+        if _delta_e(_hex_to_rgb(item_hex), _hex_to_rgb(ci_hex)) <= _SIMILAR_DELTA_E:
+            return True
+    a, b = _norm_color(item_name), _norm_color(_field(ci, "color", ""))
+    return bool(a and b and (a in b or b in a))
+
+
+def _summarize(ci) -> dict:
+    return {
+        "label": _field(ci, "label", ""),
+        "color": _field(ci, "color", ""),
+        "category": _field(ci, "category", ""),
+        "fit": _field(ci, "fit", ""),
+        "score": _field(ci, "score", 0),
+    }
+
+
 def find_closet_match_for_item(clothing_result: dict, closet_items: list) -> list[dict]:
-    """옷장에서 같은 카테고리 + 색 거리(Delta-E) 가까운 옷 찾기.
-    순수 계산 — Gemini 호출 없음.
-    closet_items: 백엔드로 들어온 ClosetItem 리스트 (label, color, category, fit, score)
-    Returns: [{"label": ..., "color": ..., "category": ..., "fit": ..., "score": int}, ...] (최대 3개)
+    """중복 구매 확인 — '이미 가진 옷(owned)' 중 같은 카테고리 + 비슷한 색을 찾는다.
+    (예전 클라이언트가 보낸 wish·passed 상태는 내 옷이 아니므로 제외.) 순수 계산 — Gemini 호출 없음.
+    Returns: [{"label", "color", "category", "fit", "score"}, ...] (최대 3개, 점수 높은 순)
     """
     if not closet_items:
         return []
-
     item_category = clothing_result.get("category", "")
     item_hex = clothing_result.get("colorHex", "")
-    item_color_name = (clothing_result.get("color") or "").strip()
+    item_name = (clothing_result.get("color") or "").strip()
 
-    matches = []
-    for ci in closet_items:
-        cat = getattr(ci, "category", "") if not isinstance(ci, dict) else ci.get("category", "")
-        if cat != item_category:
-            continue
-        # 옷장 아이템에 hex가 없을 수 있음 (요약 모델은 label·color만 가짐).
-        # 색 이름이 같으면 비슷하다고 보고 후보로 포함.
-        ci_color = getattr(ci, "color", "") if not isinstance(ci, dict) else ci.get("color", "")
-        ci_label = getattr(ci, "label", "") if not isinstance(ci, dict) else ci.get("label", "")
-        ci_fit = getattr(ci, "fit", "") if not isinstance(ci, dict) else ci.get("fit", "")
-        ci_score = getattr(ci, "score", 0) if not isinstance(ci, dict) else ci.get("score", 0)
-
-        # 색 이름이 겹치면 후보 (느슨한 기준)
-        if ci_color and item_color_name and (ci_color in item_color_name or item_color_name in ci_color):
-            matches.append({
-                "label": ci_label,
-                "color": ci_color,
-                "category": cat,
-                "fit": ci_fit,
-                "score": ci_score,
-            })
-
-    # 점수 높은 순으로 정렬, 최대 3개
+    matches = [
+        _summarize(ci)
+        for ci in closet_items
+        if (_field(ci, "status", "owned") or "owned") == "owned"
+        and _field(ci, "category", "") == item_category
+        and _is_similar_color(item_hex, item_name, ci)
+    ]
     matches.sort(key=lambda m: m.get("score", 0), reverse=True)
     return matches[:3]
 
@@ -1469,10 +2004,10 @@ def chat_stream(message: str, history: list, use_closet: bool, user_tone: dict |
 
 [좋은 답변 예시]
 Q: "내 옷장에서 가장 잘 받는 옷이 뭐야?"
-A: 지금 옷장에 8벌이 있고, 그중 잘 받는 색으로 분류된 옷은 라벤더 니트(86점)와 라이트 워싱 데님 팬츠(82점)예요. 둘 다 여름 쿨톤에 잘 어울리는 부드러운 색이라 점수가 높게 나왔어요. 더 자세히 보고 싶은 아이템이 있으면 옷장 페이지에서 확인하실 수 있어요.
+A: 지금 옷장에 8벌이 있고, 그중 잘 받는 색으로 분류된 옷은 라벤더 니트(100점)와 라이트 워싱 데님 팬츠(96점)예요. 둘 다 여름 쿨톤에 잘 어울리는 부드러운 색이라 점수가 높게 나왔어요. 더 자세히 보고 싶은 아이템이 있으면 옷장 페이지에서 확인하실 수 있어요.
 
 Q: "라벤더는 나한테 어울려?"
-A: 네, 잘 받는 편이에요. 라벤더는 당신의 베스트 컬러 중 하나로 분석돼 있고, 옷장에 있는 라벤더 니트도 86점이 나왔어요. 비슷한 톤대의 소프트모브나 베이비라일락도 잘 어울릴 색이에요.
+A: 네, 잘 받는 편이에요. 라벤더는 당신의 베스트 컬러 중 하나로 분석돼 있고, 옷장에 있는 라벤더 니트도 100점이 나왔어요. 비슷한 톤대의 소프트모브나 베이비라일락도 잘 어울릴 색이에요.
 
 [피해야 할 답변]
 - "라벤더 니트에 그레이 슬랙스 매치하면 잘 어울려요" (코디 추천 — 금지)

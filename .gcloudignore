@@ -9,3 +9,11 @@ __pycache__/
 data/
 .DS_Store
 .vscode/
+
+# 테스트 (운영 이미지 불필요)
+tests/
+.pytest_cache/
+.coverage
+htmlcov/
+requirements-dev.txt
+pytest.ini

@@ -7,7 +7,8 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request
 
 from limiter import limiter
 from schemas import ToneRequest, ToneUpdateRequest
-from services.ai_service import analyze_tone
+from services.ai_service import tone_key
+from services.cache import analyze_tone_cached
 
 router = APIRouter()
 
@@ -59,7 +60,7 @@ def save_user_tone(session_id: str, data: dict) -> None:
 @limiter.limit("3/minute")
 async def analyze(request: Request, req: ToneRequest, session_id: str = Depends(get_session_id)):
     try:
-        result = analyze_tone(req.image)
+        result, _ = analyze_tone_cached(req.image)
         if result.get("error"):
             return result
         # drapeImages는 용량이 크므로 저장 시 제외
@@ -77,7 +78,7 @@ async def get_current_tone(request: Request, session_id: str = Depends(get_sessi
     data = get_user_tone(session_id)
     if data is None:
         raise HTTPException(status_code=404, detail="톤 분석 결과가 없습니다")
-    return data
+    return {**data, "toneKey": tone_key(data)}
 
 
 @router.put("/update")
@@ -86,4 +87,4 @@ async def update_tone(request: Request, data: ToneUpdateRequest, session_id: str
     current = get_user_tone(session_id) or {}
     current.update(data.model_dump(exclude_none=True))
     save_user_tone(session_id, current)
-    return current
+    return {**current, "toneKey": tone_key(current)}

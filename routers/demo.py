@@ -3,6 +3,7 @@ from fastapi import APIRouter, Depends, Request
 
 from limiter import limiter
 from routers.tone import get_session_id, save_user_tone
+from services.ai_service import rescore_item, tone_key
 
 router = APIRouter()
 
@@ -51,14 +52,26 @@ _DEMO_TONE = {
 }
 
 
-# 시연용 미리 분석된 옷장 5벌
-_DEMO_CLOSET = [
-    {"label": "오버사이즈 베이지 셔츠", "color": "베이지", "category": "상의", "fit": "애매함", "score": 58},
-    {"label": "라벤더 니트", "color": "라벤더", "category": "상의", "fit": "잘 어울림", "score": 86},
-    {"label": "라이트 워싱 데님 팬츠", "color": "라이트블루", "category": "하의", "fit": "잘 어울림", "score": 82},
-    {"label": "체크 트위드 자켓", "color": "쿨베이지", "category": "아우터", "fit": "잘 어울림", "score": 78},
-    {"label": "오렌지 H 라인 스커트", "color": "오렌지", "category": "하의", "fit": "비추천", "score": 32},
+# 시연용 미리 분석된 옷장 (가진 옷)
+# 사용자가 올린 옷과 겹치면 에이전트의 기억이 드러나도록 구성:
+#   하늘색 계열 옷 → 가진 스카이블루 셔츠와 겹침(중복 구매 안내)
+_DEMO_CLOTHES = [
+    {"label": "스카이블루 옥스퍼드 셔츠", "color": "스카이블루", "category": "상의", "colorHex": "#B9D3EA"},
+    {"label": "라벤더 니트", "color": "라벤더", "category": "상의", "colorHex": "#D9D2F0"},
+    {"label": "라이트 워싱 데님 팬츠", "color": "라이트블루", "category": "하의", "colorHex": "#A9BFD8"},
+    {"label": "오버사이즈 베이지 셔츠", "color": "베이지", "category": "상의", "colorHex": "#D8C8A8"},
+    {"label": "오렌지 H 라인 스커트", "color": "오렌지", "category": "하의", "colorHex": "#E8742A"},
 ]
+
+
+def _demo_closet() -> list[dict]:
+    """점수는 손으로 적지 않고 실제 옷 분석과 같은 계산(rescore_item)으로 매긴다.
+    그래야 데모에서 톤을 바꿨다가 돌아와도, 사진으로 올린 옷과도 점수 기준이 같다."""
+    return [{**c, "status": "owned", **rescore_item(c["colorHex"], c["color"], c["category"], _DEMO_TONE)}
+            for c in _DEMO_CLOTHES]
+
+
+_DEMO_CLOSET = _demo_closet()
 
 
 @router.post("/seed")
@@ -70,7 +83,9 @@ async def seed_demo(request: Request, session_id: str = Depends(get_session_id))
         "ok": True,
         "tone": _DEMO_TONE,
         "closet": _DEMO_CLOSET,
-        "message": "데모 시드 완료 — 여름 쿨톤 + 옷장 5벌이 세팅됐어요.",
+        # 데모 옷장 점수는 이 데모 톤 기준 — 톤을 바꾸기 전까지는 다시 매기지 않는다
+        "toneKey": tone_key(_DEMO_TONE),
+        "message": "데모 시드 완료 — 여름 쿨톤 + 데모 옷장이 세팅됐어요.",
     }
 
 

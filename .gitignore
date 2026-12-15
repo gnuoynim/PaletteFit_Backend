@@ -16,3 +16,8 @@ data/
 .vscode/
 .idea/
 .DS_Store
+
+# Test artifacts
+.pytest_cache/
+.coverage
+htmlcov/
